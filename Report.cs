@@ -207,6 +207,12 @@ internal static class Report
         List(orphans, "      - ");
 
         Both("");
+        Both("Lyrics:");
+        var lyrics = Lyrics.Summary(present.Select(FileOf));
+        foreach (var l in lyrics.Lines) Both(l);
+        List(lyrics.Missing, "      - ");
+
+        Both("");
         if (stillMissing.Count > 0)
             Both("Next: tracks marked 'no confident match' are in tracks/unmatched.log (retry with --retry-unmatched); rejected downloads are in tracks/rejected.log.");
         Both(" RESULT: " + verdict);

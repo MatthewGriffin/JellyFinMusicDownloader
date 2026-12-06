@@ -52,6 +52,29 @@ internal static class Lyrics
         }
     }
 
+    /// <summary>The lyrics section of the run report, for these songs, plus the ones with no lyrics anywhere.</summary>
+    public static (List<string> Lines, List<string> Missing) Summary(IEnumerable<string> files)
+    {
+        var state = Load(Program.DataDir + "lyrics_state.json");
+        var all = files.Distinct(StringComparer.Ordinal).ToList();
+        var status = all.GroupBy(f => state.TryGetValue(f, out var e) ? e.Status : "unchecked")
+            .ToDictionary(g => g.Key, g => g.OrderBy(x => x, StringComparer.Ordinal).ToList());
+        int C(string s) => status.TryGetValue(s, out var l) ? l.Count : 0;
+
+        var saved = C("relaxed") + C("youtube") + C("existing");
+        var lines = new List<string>
+        {
+            $"  on LrcLib (Jellyfin fetches these itself) : {C("lrclib")}",
+            $"  saved next to the song (.lrc / .txt)      : {saved}  ({C("youtube")} from YouTube captions, " +
+            $"{C("relaxed")} from a looser LrcLib match, {C("existing")} already there)",
+            $"  instrumental (no lyrics to have)          : {C("instrumental")}"
+        };
+        if (C("unchecked") > 0)
+            lines.Add($"  not checked yet                           : {C("unchecked")}  (skipped or LrcLib unreachable; checked next run)");
+        lines.Add($"  no lyrics found anywhere                  : {C("none")}");
+        return (lines, status.GetValueOrDefault("none") ?? []);
+    }
+
     public static void Run(string saveLocation, bool retry, bool autoCaptions)
     {
         var statePath = Program.DataDir + "lyrics_state.json";
