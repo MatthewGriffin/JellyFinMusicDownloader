@@ -258,14 +258,35 @@ def _process_tracks_data(sp: spotipy.Spotify, tracks_data, logger, source_descri
                 logger.warning(f"Error processing track at position {track_index} from {source_description}: {e}")
                 continue
 
-        # Get next page of results
-        try:
-            tracks_data = sp.next(tracks_data) if tracks_data and tracks_data.get('next') else None
-        except:
+        # Get next page of results. A failed page must never end the list quietly: a truncated export looks
+        # like a real (shorter) playlist downstream, so retry, and give up loudly if it keeps failing.
+        if tracks_data and tracks_data.get('next'):
+            tracks_data = _next_page(sp, tracks_data, logger, source_description)
+        else:
             tracks_data = None
 
     logger.debug(f"Retrieved {len(tracks)} tracks from {source_description}.")
     return tracks
+
+
+class ExportIncomplete(Exception):
+    """A playlist could not be read completely; its previous export is left as it was."""
+
+
+def _next_page(sp, page, logger, source_description, attempts=6):
+    for attempt in range(1, attempts + 1):
+        try:
+            return sp.next(page)
+        except Exception as e:
+            wait = 2 * attempt
+            headers = getattr(e, 'headers', None) or {}
+            try:
+                wait = max(wait, int(headers.get('Retry-After', 0)) + 1)  # Spotify says how long to back off
+            except (TypeError, ValueError):
+                pass
+            logger.warning(f"Next page of {source_description} failed (attempt {attempt}/{attempts}): {e}. Retrying in {wait}s")
+            time.sleep(wait)
+    raise ExportIncomplete(f"could not read all of {source_description}")
 
 
 def get_playlist_tracks(sp: spotipy.Spotify, playlist_id: str, logger) -> list:
@@ -284,7 +305,7 @@ def get_playlist_tracks(sp: spotipy.Spotify, playlist_id: str, logger) -> list:
         tracks_data = sp.playlist_items(playlist_id)
     except Exception as e:
         logger.error(f"Failed to retrieve playlist items for playlist ID {playlist_id}: {e}")
-        return []
+        raise ExportIncomplete(f"could not read playlist ID {playlist_id}")
     
     return _process_tracks_data(sp, tracks_data, logger, f"playlist ID {playlist_id}")
 
@@ -304,7 +325,7 @@ def get_user_saved_tracks(sp: spotipy.Spotify, logger) -> list:
         tracks_data = sp.current_user_saved_tracks()
     except Exception as e:
         logger.error(f"Failed to retrieve user saved tracks: {e}")
-        return []
+        raise ExportIncomplete("could not read liked songs")
     
     return _process_tracks_data(sp, tracks_data, logger, "liked songs")
 
@@ -724,8 +745,12 @@ def export_liked_songs(sp: spotipy.Spotify, split: bool, output_dir: Path,
     """
     logger.info("Exporting liked songs (saved tracks)")
     
-    tracks = get_user_saved_tracks(sp, logger)
-    
+    try:
+        tracks = get_user_saved_tracks(sp, logger)
+    except ExportIncomplete as e:
+        logger.error(f"Liked songs NOT exported ({e}); the previous export is kept")
+        return 0, 0
+
     if not tracks:
         logger.warning("No liked songs found to export")
         if report_data is not None:
@@ -838,7 +863,11 @@ def export_playlists(sp: spotipy.Spotify, split: bool, output_dir: Path,
         owner_id = playlist.get('owner', {}).get('id', 'unknown')
         logger.info(f"Exporting playlist: '{playlist_name}' (Owner: {owner_name} [{owner_id}])")
 
-        tracks = get_playlist_tracks(sp, playlist['id'], logger)
+        try:
+            tracks = get_playlist_tracks(sp, playlist['id'], logger)
+        except ExportIncomplete as e:
+            logger.error(f"Playlist '{playlist_name}' NOT exported ({e}); the previous export is kept")
+            continue
         total_tracks += len(tracks)
 
         playlist_obj = {
