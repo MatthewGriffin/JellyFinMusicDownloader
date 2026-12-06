@@ -16,3 +16,6 @@ spotify_lib/.cache
 
 # Downloaded music, playlists, trims and exported Spotify data
 MissingJsons/
+
+# Private Python environment the app creates for the Spotify export
+spotify_lib/.venv/

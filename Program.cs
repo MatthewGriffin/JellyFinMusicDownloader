@@ -207,7 +207,62 @@ internal static class Program
 
     private static void GetPlaylistsJSON()
     {
-        RunGetPlaylistsJSON("python", PythonScriptArgs);
+        RunGetPlaylistsJSON(EnsurePython(), PythonScriptArgs);
+    }
+
+    /// <summary>
+    ///     The Spotify export needs a few Python packages (spotipy, python-dotenv). They live in a private virtual
+    ///     environment (spotify_lib/.venv) that is created and filled from spotify_lib/requirements.txt when something
+    ///     is missing, so a system Python upgrade can't break the export. Returns the python to run (falls back to the
+    ///     system one, with a message, if the environment can't be set up).
+    /// </summary>
+    private static string EnsurePython()
+    {
+        var lib = Path.GetFullPath("spotify_lib") + "/";
+        var venvPython = lib + ".venv/bin/python";
+        var requirements = lib + "requirements.txt";
+        const string check = "import spotipy, dotenv";
+
+        bool Ok(string python) => Quiet(python, ["-c", check]) == 0;
+
+        if (File.Exists(venvPython) && Ok(venvPython)) return venvPython;
+
+        UI.WriteLine("Python packages for the Spotify export are missing: setting them up in spotify_lib/.venv ...");
+        if (!File.Exists(venvPython) && Quiet("python", ["-m", "venv", lib + ".venv"]) != 0)
+        {
+            UI.WriteLine("  Could not create a Python virtual environment (on Fedora: sudo dnf install python3-pip). Using system python.");
+            return "python";
+        }
+
+        if (Quiet(venvPython, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", requirements]) != 0 || !Ok(venvPython))
+        {
+            UI.WriteLine("  Installing the packages failed (no internet?). Try: {0} -m pip install -r {1}", venvPython, requirements);
+            return File.Exists(venvPython) ? venvPython : "python";
+        }
+
+        UI.WriteLine("  Done.");
+        return venvPython;
+    }
+
+    /// <summary>Runs a command to completion with its output shown only on failure; returns the exit code (-1 if it can't start).</summary>
+    private static int Quiet(string fileName, string[] args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo { FileName = fileName, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            if (p == null) return -1;
+            var err = p.StandardError.ReadToEndAsync();
+            p.StandardOutput.ReadToEnd();
+            p.WaitForExit();
+            if (p.ExitCode != 0 && args.Contains("pip")) UI.WriteLine("  {0}", err.GetAwaiter().GetResult().Trim());
+            return p.ExitCode;
+        }
+        catch
+        {
+            return -1;
+        }
     }
 
     private static void RunGetPlaylistsJSON(string pycommand, string args)
