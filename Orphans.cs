@@ -22,7 +22,7 @@ internal static class Orphans
     public static List<string> Find(string saveLocation, IEnumerable<PlaylistDef> processed)
     {
         var expected = processed.SelectMany(p => p.tracks).Select(Library.FileNameFor).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return Directory.GetFiles(saveLocation, "*.mp3").Select(f => Path.GetFileName(f)!)
+        return Layout.Mp3s(saveLocation)
             .Where(f => !expected.Contains(f)).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
@@ -33,7 +33,7 @@ internal static class Orphans
         var orphans = Find(saveLocation, processed);
         if (orphans.Count == 0) return;
 
-        var total = Directory.GetFiles(saveLocation, "*.mp3").Length;
+        var total = Layout.Mp3s(saveLocation).Count;
         var limit = Math.Max(AlwaysAllowed, (int)(total * MaxShare));
         Console.WriteLine();
         if (orphans.Count > limit && !force)
@@ -49,10 +49,15 @@ internal static class Orphans
         var manifest = new List<string>();
         foreach (var file in orphans)
         {
-            var dest = Path.Combine(folder, file);
-            for (var i = 2; File.Exists(dest); i++) dest = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(file)} ({i}).mp3");
+            // orphaned/ is flat, and different songs can share a file name: call each one "Song-Artist.mp3" there.
+            var key = Library.TrackKeys(file).OrderBy(k => k, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+            var name = key != null ? Library.KeyFileName(key) : Path.GetFileName(file);
+            var dest = Path.Combine(folder, name);
+            for (var i = 2; File.Exists(dest); i++) dest = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(name)} ({i}).mp3");
             File.Move(saveLocation + file, dest);
+            Lyrics.MoveSidecars(saveLocation + file, dest);
             Library.Forget(file);
+            Layout.RemoveEmptyFolders(saveLocation, file);
             manifest.Add($"{DateTime.Now:yyyy-MM-dd HH:mm}  {file}");
         }
 
@@ -70,13 +75,24 @@ internal static class Orphans
         {
             var folder = Folder(saveLocation);
             if (!Directory.Exists(folder)) return false;
-            var want = Library.DefaultFileName(t);
+            var want = Library.KeyFileName(Program.TrackKey(t));
             var hit = Directory.GetFiles(folder, "*.mp3").Select(f => Path.GetFileName(f)!)
                 .FirstOrDefault(f => f.Equals(want, StringComparison.OrdinalIgnoreCase));
-            if (hit == null || File.Exists(saveLocation + hit)) return false;
+            if (hit == null) return false;
+            var target = Library.Reserve(t);
+            try
+            {
+                if (File.Exists(saveLocation + target)) return false;
+                Directory.CreateDirectory(saveLocation + Layout.FolderOf(target));
+                File.Move(Path.Combine(folder, hit), saveLocation + target);
+                Lyrics.MoveSidecars(Path.Combine(folder, hit), saveLocation + target);
+                Library.Adopt(t, target); // re-tagged at the end of the run, which also restores the folder's cover.jpg
+            }
+            finally
+            {
+                Library.Release(target);
+            }
 
-            File.Move(Path.Combine(folder, hit), saveLocation + hit);
-            Library.Adopt(hit);
             UI.WriteLine("Restored '{0}' from orphaned/ (the song is back in a playlist)", hit);
             return true;
         }

@@ -6,8 +6,11 @@ namespace JFSI_MissingMusic_Downloader;
 
 internal static class Program
 {
-    private const string SaveLocation = "/run/media/system/SSD3/JFSI_MissingMusic_Downloader/MissingJsons/tracks/";
-    private const string JsonLocation = "/run/media/system/SSD3/JFSI_MissingMusic_Downloader/MissingJsons/Jsons/";
+    // JFSI_DATA_DIR points the app at another copy of MissingJsons/ (used to try changes without touching the real one).
+    internal static readonly string DataDir = (Environment.GetEnvironmentVariable("JFSI_DATA_DIR")
+                                               ?? "/run/media/system/SSD3/JFSI_MissingMusic_Downloader/MissingJsons").TrimEnd('/') + "/";
+    private static readonly string SaveLocation = DataDir + "tracks/";
+    private static readonly string JsonLocation = DataDir + "Jsons/";
     private const int MaxParallelDownloads = 4; // lower this if YouTube starts rate-limiting
     private static readonly object LogLock = new();
     private static readonly List<PlaylistDef> AllPlaylists = [];
@@ -26,6 +29,22 @@ internal static class Program
         _keepOrphans = args.Contains("--keep-orphans");   // don't move songs that are in none of your playlists
         _forceOrphans = args.Contains("--force-orphans"); // move them even if that is an unusually large share of the library
         _skipTagging = args.Contains("--no-tag"); // leave files with YouTube's tags and no cover art
+
+        // Lyrics / change-folder steps on their own: no Spotify export, no downloads.
+        if (args.Contains("--lyrics-only") || args.Contains("--snapshot"))
+        {
+            Library.Init(SaveLocation);
+            if (args.Contains("--lyrics-only")) Lyrics.Run(SaveLocation, args.Contains("--retry-lyrics"), args.Contains("--lyrics-auto-captions"));
+            if (args.Contains("--snapshot")) Changes.Run(SaveLocation);
+            return;
+        }
+
+        // Library layout only: no Spotify export, no yt-dlp, no downloads. Uses the playlists already exported.
+        if (args.Contains("--organize") || args.Contains("--organize-undo"))
+        {
+            Environment.ExitCode = Reorganize(args.Contains("--organize-undo"), args.Contains("--apply")) ? 0 : 1;
+            return;
+        }
 
         if (args.Contains("--retry-unmatched"))
         {
@@ -53,7 +72,7 @@ internal static class Program
             UI.WriteLine("Merged {0} duplicate file(s): same YouTube video and byte-identical, so each now has ONE copy " +
                          "(the extra copies are in MissingJsons/merged_duplicates/)", merged.Count);
 
-        var jsons = Directory.GetFiles(JsonLocation);
+        var jsons = Directory.GetFiles(JsonLocation).OrderBy(f => f, StringComparer.Ordinal).ToArray();
         UI.Start(jsons.Sum(CountTracks));
         foreach (var path in jsons)
             if (File.Exists(path))
@@ -83,14 +102,43 @@ internal static class Program
         if (!_skipTagging) Tagger.TagAll(SaveLocation, AllPlaylists); // Spotify tags + cover art for every file not done yet
         if (!_keepOrphans) Orphans.MoveAll(SaveLocation, AllPlaylists, _forceOrphans); // dedicated step: songs in no playlist leave the library
 
+        if (!_skipTagging && !args.Contains("--no-lyrics"))
+            Lyrics.Run(SaveLocation, args.Contains("--retry-lyrics"), args.Contains("--lyrics-auto-captions"));
+
         // Final pass: now that trims are resolved, rewrite every playlist from what is really on disk.
         foreach (var playlist in AllPlaylists) Generate3MUPlaylist(playlist);
         UI.WriteLine("Init Cleanup");
         PostCleanup();
+        if (!args.Contains("--no-changes")) Changes.Run(SaveLocation); // what changed this run, ready to upload
 
         // Exit code 0 only when every track of every processed playlist is on disk and verified (usable from scripts).
         Environment.ExitCode = Report.Print(AllPlaylists, SaveLocation) ? 0 : 1;
     }
+
+    private static bool Reorganize(bool undo, bool apply)
+    {
+        var playlists = LoadPlaylists();
+        if (playlists.Count == 0)
+        {
+            Console.WriteLine("No exported playlists found in {0}: nothing was changed", JsonLocation);
+            return false;
+        }
+
+        Library.Init(SaveLocation);
+        var ok = undo ? Layout.Undo(SaveLocation) : Layout.Organize(SaveLocation, playlists, apply);
+        if (ok && (undo || apply))
+            foreach (var playlist in playlists) Generate3MUPlaylist(playlist);
+        return ok;
+    }
+
+    /// <summary>The exported playlists that are not skipped, in the order a normal run processes them.</summary>
+    private static List<PlaylistDef> LoadPlaylists() =>
+        Directory.GetFiles(JsonLocation, "*.json")
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .Select(f => JsonConvert.DeserializeObject<List<PlaylistDef>>(File.ReadAllText(f)))
+            .Where(list => list is { Count: > 0 } && SkipReason(list[0]) == null)
+            .Select(list => list![0])
+            .ToList();
 
     /// <summary>
     ///     True for playlists you only follow (owned by another Spotify user and not collaborative): they are not
@@ -127,7 +175,7 @@ internal static class Program
         var all = new List<TrackObj>();
         try
         {
-            foreach (var f in Directory.GetFiles(JsonLocation, "*.json"))
+            foreach (var f in Directory.GetFiles(JsonLocation, "*.json").OrderBy(f => f, StringComparer.Ordinal))
             {
                 var list = JsonConvert.DeserializeObject<List<PlaylistDef>>(File.ReadAllText(f));
                 if (list is { Count: > 0 } && SkipReason(list[0]) == null) all.AddRange(list[0].tracks);
@@ -174,7 +222,7 @@ internal static class Program
 
     private static void ProcessFilesInFolder(string folderPath)
     {
-        var files = Directory.GetFiles(folderPath, "*.json");
+        var files = Directory.GetFiles(folderPath, "*.json").OrderBy(f => f, StringComparer.Ordinal);
         foreach (var file in files)
         {
             UI.WriteLine("Processing file {0}", file);
@@ -211,9 +259,9 @@ internal static class Program
                     continue;
                 }
 
-                // #EXTINF:<length in whole seconds>,<display title>   (-1 = unknown)
+                // #EXTINF:<length in whole seconds>,<song title>   (-1 = unknown)
                 var seconds = track.duration_ms is > 0 ? (int)Math.Round(track.duration_ms.Value / 1000.0) : -1;
-                lines.Add("#EXTINF:" + seconds + "," + track.artist + " - " + track.name);
+                lines.Add("#EXTINF:" + seconds + "," + track.name);
                 lines.Add("./" + file); // relative to the .m3u, which lives in the same folder as the mp3s
                 listed++;
             }
@@ -407,25 +455,45 @@ internal static class Program
             return true;
         }
 
-        var fileName = Library.DefaultFileName(track);
-        var stem = fileName[..^4];
+        var fileName = Library.Reserve(track);
+        try
+        {
+            return Fetch(track, videoId, videoKey, fileName, start, end, userChosen);
+        }
+        finally
+        {
+            Library.Release(fileName);
+        }
+    }
+
+    private static bool Fetch(TrackObj track, string videoId, string videoKey, string fileName, double? start, double? end,
+        bool userChosen)
+    {
+        var trimmed = start.HasValue && end.HasValue;
+        var folder = Layout.FolderOf(fileName);
+        var stem = Path.GetFileName(fileName)[..^4];
+        Directory.CreateDirectory(SaveLocation + folder);
         var section = trimmed
             ? string.Format(CultureInfo.InvariantCulture,
                 " --download-sections \"*{0:0.###}-{1:0.###}\" --force-keyframes-at-cuts", start, end)
             : "";
         RunCommand("yt-dlp", false, true, "\"https://www.youtube.com/watch?v=" + videoId +
                                          "\" -t mp3 -q --sleep-interval 1 --max-sleep-interval 3 --windows-filenames -o \"" +
-                                         stem + ".%(ext)s\" -P " + SaveLocation +
-                                         " --embed-metadata --cookies-from-browser firefox" +
+                                         stem + ".%(ext)s\" -P \"" + SaveLocation + folder +
+                                         "\" --embed-metadata --cookies-from-browser firefox" +
                                          " --js-runtimes node --remote-components ejs:github" + section);
 
         var path = SaveLocation + fileName;
-        if (!File.Exists(path)) return false;
+        if (!File.Exists(path))
+        {
+            Layout.RemoveEmptyFolders(SaveLocation, fileName);
+            return false;
+        }
 
         // You chose this video yourself: don't second-guess it. (A trim still has its length checked.)
         if (userChosen && !trimmed)
         {
-            Library.Register(fileName, videoKey);
+            Library.Register(track, fileName, videoKey);
             if (!_skipTagging) Tagger.Apply(SaveLocation, fileName, track);
             return true;
         }
@@ -436,12 +504,13 @@ internal static class Program
             : Verifier.Check(path, track, (track.duration_ms ?? 0) / 1000.0, 8, true);
         if (result.Ok)
         {
-            Library.Register(fileName, videoKey);
+            Library.Register(track, fileName, videoKey);
             if (!_skipTagging) Tagger.Apply(SaveLocation, fileName, track);
             return true;
         }
 
         File.Delete(path);
+        Layout.RemoveEmptyFolders(SaveLocation, fileName);
         Report.Note(TrackKey(track), "rejected after download: " + result.Reason);
         UI.WriteLine("!!! Rejected after download, file deleted: {0} - {1}: {2}", track.name, track.artist, result.Reason);
         lock (LogLock)

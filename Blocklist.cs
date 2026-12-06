@@ -10,7 +10,7 @@ namespace JFSI_MissingMusic_Downloader;
 /// </summary>
 internal static class Blocklist
 {
-    private const string FilePath = "/run/media/system/SSD3/JFSI_MissingMusic_Downloader/MissingJsons/playlist_blocklist.txt";
+    private static readonly string FilePath = Program.DataDir + "playlist_blocklist.txt";
 
     private const string Defaults = """
         # Playlists to skip. One name per line (case-insensitive). * matches anything. Lines starting with # are ignored.

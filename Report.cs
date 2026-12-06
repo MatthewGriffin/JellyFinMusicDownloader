@@ -101,7 +101,7 @@ internal static class Report
         // mp3s that belong to no processed playlist (informational only, never touched)
         var expectedFiles = unique.Select(FileOf).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var orphans = Directory.Exists(saveLocation)
-            ? Directory.GetFiles(saveLocation, "*.mp3").Select(Path.GetFileName).Where(f => !expectedFiles.Contains(f!)).OrderBy(f => f).ToList()
+            ? Layout.Mp3s(saveLocation).Where(f => !expectedFiles.Contains(f)).OrderBy(f => f).ToList()
             : [];
 
         // ---------------- verdict ----------------
@@ -204,7 +204,7 @@ internal static class Report
             Both($"  orphaned songs moved this run: {Orphans.MovedThisRun}  (to MissingJsons/orphaned/, listed in ORPHANED.txt; they come back automatically if a playlist wants them again)");
         if (Orphans.Refused != null) Both("  ORPHAN STEP SKIPPED: " + Orphans.Refused);
         Both($"  mp3s still in no processed playlist: {orphans.Count}");
-        List(orphans.Select(o => o!).ToList(), "      - ");
+        List(orphans, "      - ");
 
         Both("");
         if (stillMissing.Count > 0)

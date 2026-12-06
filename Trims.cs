@@ -18,7 +18,7 @@ internal enum Step { Done, Skipped, Eof }
 /// </summary>
 internal static class Trims
 {
-    private const string StorePath = "/run/media/system/SSD3/JFSI_MissingMusic_Downloader/MissingJsons/trims.json";
+    private static readonly string StorePath = Program.DataDir + "trims.json";
     private const double LengthWarnSeconds = 3; // warn if your range differs from Spotify's length by more than this
 
     private static readonly object Gate = new();

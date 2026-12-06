@@ -16,7 +16,7 @@ internal static class Tagger
 
     /// <summary>What a file was tagged with. A different value (new cover, corrected album...) triggers a re-tag.</summary>
     public static string TagKey(TrackObj t) =>
-        string.Join("|", t.album_image_url ?? "", t.album, t.album_artist ?? "", t.name, t.artist, t.album_release_date ?? "",
+        string.Join("|", "artist-v2", t.album_image_url ?? "", t.album, t.album_artist ?? "", t.name, t.artist, t.album_release_date ?? "",
             t.track_number?.ToString() ?? "", t.disc_number?.ToString() ?? "");
 
     /// <summary>Tag one file. Returns false (file left exactly as it was) on any problem.</summary>
@@ -45,7 +45,9 @@ internal static class Tagger
             var albumArtist = string.IsNullOrWhiteSpace(t.album_artist)
                 ? t.artist.Split(',')[0].Trim()
                 : string.Join("; ", t.album_artist.Split(',').Select(a => a.Trim()).Where(a => a.Length > 0));
-            Arg("-metadata", "title=" + t.name, "-metadata", "artist=" + artists, "-metadata", "album=" + t.album,
+            // "artist" carries only the main artist (LrcLib and Jellyfin match on one); the full list goes in "artists".
+            var mainArtist = artists.Split(';')[0].Trim();
+            Arg("-metadata", "title=" + t.name, "-metadata", "artist=" + mainArtist, "-metadata", "artists=" + artists, "-metadata", "album=" + t.album,
                 "-metadata", "album_artist=" + albumArtist, "-metadata", "yt_title=" + before.Value.Title);
             if (!string.IsNullOrWhiteSpace(t.album_release_date)) Arg("-metadata", "date=" + t.album_release_date);
             if (t.track_number is > 0) Arg("-metadata", "track=" + t.track_number);
@@ -73,6 +75,7 @@ internal static class Tagger
             }
 
             File.Move(tmp, path, true);
+            if (art != null) Layout.WriteCover(saveLocation, Layout.FolderOf(fileName), art, true);
             if (art != null || !wantedArt) Library.MarkTagged(fileName, TagKey(t)); // missing cover => try again next run
             return true;
         }
@@ -87,15 +90,28 @@ internal static class Tagger
         }
     }
 
+    /// <summary>
+    ///     The one Spotify entry that decides each file's tags, cover and album folder. A file may serve several entries
+    ///     (the same song on a single and on an album, or two entries sharing a video). It keeps the entry it is already
+    ///     tagged with, so it never flips between albums; otherwise the first entry in playlist order wins.
+    /// </summary>
+    public static List<(TrackObj Track, string File)> EntryPerFile(string saveLocation, IEnumerable<PlaylistDef> playlists) =>
+        playlists.SelectMany(p => p.tracks)
+            .Select(t => (Track: t, File: Library.FileNameFor(t)))
+            .GroupBy(x => x.File, StringComparer.OrdinalIgnoreCase)
+            .Where(g => File.Exists(saveLocation + g.First().File))
+            .Select(g =>
+            {
+                var current = Library.TaggedWith(g.First().File);
+                var match = g.FirstOrDefault(x => TagKey(x.Track) == current);
+                return match.Track != null ? match : g.First();
+            })
+            .ToList();
+
     /// <summary>Tag every file in the library that isn't tagged yet (or whose Spotify data changed).</summary>
     public static void TagAll(string saveLocation, IEnumerable<PlaylistDef> playlists)
     {
-        // One file may serve several Spotify entries (same YouTube video): it takes the FIRST entry's album and cover.
-        var todo = playlists.SelectMany(p => p.tracks)
-            .DistinctBy(Program.TrackKey, StringComparer.OrdinalIgnoreCase)
-            .Select(t => (Track: t, File: Library.FileNameFor(t)))
-            .Where(x => File.Exists(saveLocation + x.File))
-            .DistinctBy(x => x.File, StringComparer.OrdinalIgnoreCase)
+        var todo = EntryPerFile(saveLocation, playlists)
             .Where(x => Library.TaggedWith(x.File) != TagKey(x.Track))
             .ToList();
         if (todo.Count == 0) return;
@@ -106,10 +122,35 @@ internal static class Tagger
         Parallel.ForEach(todo, new ParallelOptions { MaxDegreeOfParallelism = 4 }, x =>
         {
             if (!Apply(saveLocation, x.File, x.Track)) Interlocked.Increment(ref failed);
+            else FollowAlbum(saveLocation, x.File, x.Track);
             var n = Interlocked.Increment(ref done);
             if (n % 50 == 0 || n == todo.Count) Console.WriteLine("  tagged {0}/{1}", n, todo.Count);
         });
         if (failed > 0) Console.WriteLine("  {0} file(s) could not be tagged (left as they were; they are retried next run)", failed);
+    }
+
+    /// <summary>Spotify moved a song to another album: move the file with it (files still loose in tracks/ wait for --organize).</summary>
+    private static void FollowAlbum(string saveLocation, string fileName, TrackObj t)
+    {
+        var current = Layout.FolderOf(fileName);
+        var wanted = Layout.AlbumFolder(t);
+        if (current.Length == 0 || current.Equals(wanted, StringComparison.OrdinalIgnoreCase)) return;
+        var target = Layout.Join(wanted, Path.GetFileName(fileName));
+        try
+        {
+            if (File.Exists(saveLocation + target)) return;
+            Directory.CreateDirectory(saveLocation + wanted);
+            File.Move(saveLocation + fileName, saveLocation + target);
+            Lyrics.MoveSidecars(saveLocation + fileName, saveLocation + target);
+            Library.Moved(fileName, target);
+            var art = DownloadArt(saveLocation, t.album_image_url);
+            if (art != null) Layout.WriteCover(saveLocation, wanted, art, true);
+            Layout.RemoveEmptyFolders(saveLocation, fileName);
+        }
+        catch (Exception e)
+        {
+            UI.WriteLine("  (could not move {0} to its album folder: {1})", fileName, e.Message);
+        }
     }
 
     private static string? DownloadArt(string saveLocation, string? url)
